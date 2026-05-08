@@ -136,10 +136,10 @@ class SLAMPipeline:
 
         # ── Route by state ────────────────────────────────────
         if self.state == TrackingState.INIT:
-            self._handle_init(kps, desc, gray)
+            self._handle_init(kps, desc, gray, frame_bgr)
 
         elif self.state == TrackingState.TRACKING:
-            self._handle_tracking(kps, desc, gray)
+            self._handle_tracking(kps, desc, gray, frame_bgr)
 
         elif self.state in (TrackingState.LOST, TrackingState.RELOC):
             self._handle_lost(kps, desc, gray)
@@ -149,9 +149,9 @@ class SLAMPipeline:
         self.map.update_trajectory(pos)
         self.map.frame_count = self._frame_idx
 
-        # Periodic map maintenance
+        # Periodic map maintenance (less aggressive for dense 3D map)
         if self._frame_idx % 60 == 0:
-            self.map.prune_map_points(max_age=400)
+            self.map.prune_map_points(max_age=10000)
 
         # ── FPS ───────────────────────────────────────────────
         now = time.time()
@@ -171,6 +171,8 @@ class SLAMPipeline:
             'fps':          self._fps,
             'trajectory':   self.map.get_trajectory(),
             'map_points':   self.map.get_map_positions(),
+            'map_colors':   self.map.get_map_colors(),
+            'kf_poses':     [kf.pose.cpu().numpy() for kf in self.map.keyframes],
             'total_dist':   self.map.total_distance,
             'frame_idx':    self._frame_idx,
         }
@@ -179,7 +181,7 @@ class SLAMPipeline:
     # STATE HANDLERS
     # ──────────────────────────────────────────────────────────
 
-    def _handle_init(self, kps, desc, gray):
+    def _handle_init(self, kps, desc, gray, frame_bgr):
         """
         Initialisation state: collect two frames with enough features
         to bootstrap the map via Essential Matrix triangulation.
@@ -226,12 +228,22 @@ class SLAMPipeline:
             pts1, pts2
         )
 
-        print(f"[INIT] Triangulated {len(pts3d)} 3D points (need 5+)")
         if len(pts3d) < 5:
-            print("[INIT] Too few 3D points — move camera MORE sideways before trying again")
-            self._init_kps  = kps
-            self._init_desc = desc
+            print("[INIT] Too few 3D points — keep moving camera to build baseline")
+            # DO NOT reset _init_kps here! We need the baseline between the first frame and current frame to grow.
             return
+
+        # Extract colors from the image at the keypoint locations
+        colors = []
+        for pt in pts2:
+            x, y = int(pt[0]), int(pt[1])
+            # BGR to RGB
+            if 0 <= y < frame_bgr.shape[0] and 0 <= x < frame_bgr.shape[1]:
+                b, g, r = frame_bgr[y, x]
+                colors.append([r, g, b])
+            else:
+                colors.append([200, 200, 200])
+        colors = np.array(colors, dtype=np.uint8)
 
         # Add initial keyframe at origin
         self.map.add_keyframe(
@@ -241,7 +253,7 @@ class SLAMPipeline:
             keypoints   = self._init_kps,
             frame_idx   = 0,
         )
-        self.map.add_map_points(pts3d)
+        self.map.add_map_points(pts3d, colors=colors)
 
         # Integrate first motion
         self.estimator.integrate_pose(R, t)
@@ -265,7 +277,7 @@ class SLAMPipeline:
         self.last_n_matches = len(matches)
         print(f"[SLAM] Initialised! {len(pts3d)} map points, {len(matches)} matches")
 
-    def _handle_tracking(self, kps, desc, gray):
+    def _handle_tracking(self, kps, desc, gray, frame_bgr):
         """
         Normal tracking: match features, estimate pose,
         optionally add keyframe.
@@ -316,15 +328,32 @@ class SLAMPipeline:
                 frame_idx   = self._frame_idx,
             )
             # Triangulate new map points from this keyframe pair
+            # Extract absolute world-to-camera poses for proper triangulation
+            T_c2w_1 = self.estimator.poses[-2]
+            T_c2w_2 = self.estimator.poses[-1]
+            
+            T_w2c_1 = torch.inverse(T_c2w_1).cpu().numpy()
+            T_w2c_2 = torch.inverse(T_c2w_2).cpu().numpy()
+
             pts1 = np.float32([self._prev_kps[m.queryIdx].pt for m in matches])
             pts2 = np.float32([kps[m.trainIdx].pt            for m in matches])
+            
             pts3d = self.estimator.triangulate(
-                self._prev_R, self._prev_t,
-                R.cpu().numpy(), t.cpu().numpy(),
+                T_w2c_1[:3, :3], T_w2c_1[:3, 3:4],
+                T_w2c_2[:3, :3], T_w2c_2[:3, 3:4],
                 pts1, pts2,
             )
             if len(pts3d) > 0:
-                self.map.add_map_points(pts3d)
+                colors = []
+                for pt in pts2:
+                    x, y = int(pt[0]), int(pt[1])
+                    if 0 <= y < frame_bgr.shape[0] and 0 <= x < frame_bgr.shape[1]:
+                        b, g, r = frame_bgr[y, x]
+                        colors.append([r, g, b])
+                    else:
+                        colors.append([200, 200, 200])
+                colors = np.array(colors, dtype=np.uint8)
+                self.map.add_map_points(pts3d, colors=colors)
 
         # Advance prev frame
         self._prev_kps  = kps

@@ -32,7 +32,7 @@ class ORBExtractor:
 
     def __init__(
         self,
-        n_features:    int   = 1000,
+        n_features:    int   = 10000,
         scale_factor:  float = 1.2,
         n_levels:      int   = 8,
         ini_threshold: int   = 15,
@@ -104,13 +104,10 @@ class ORBExtractor:
     def _grid_select(self, keypoints, descriptors, W, H):
         """
         Divide frame into a grid and keep the best K keypoints
-        per cell (instead of just 1). This prevents feature clustering
-        while still allowing enough features for matching.
-
-        With grid_rows=4, grid_cols=6, keep_per_cell=8 →
-        up to 192 features, well spread across the frame.
+        per cell. This prevents feature clustering while still
+        allowing enough features for matching.
         """
-        keep_per_cell = 8    # keep top-8 per cell by response score
+        keep_per_cell = max(10, self.n_features // (self.grid_rows * self.grid_cols))
         cell_w = W / self.grid_cols
         cell_h = H / self.grid_rows
 
@@ -165,4 +162,4 @@ class ORBExtractor:
                 if m.distance < ratio * n.distance:
                     good.append(m)
 
-        return sorted(good, key=lambda x: x.distance)
+        return sorted(good, key=lambda x: x.distance)   

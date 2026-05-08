@@ -42,6 +42,7 @@ class MapPoint:
     id:          int
     position:    np.ndarray            # [3] XYZ world coords
     descriptor:  np.ndarray            # [32] representative ORB descriptor
+    color:       np.ndarray = field(default_factory=lambda: np.array([200, 200, 200], dtype=np.uint8)) # [3] RGB color
     observations: int = 1              # how many keyframes see this point
     last_seen:   int  = 0             # frame index when last observed
 
@@ -134,26 +135,29 @@ class SLAMMap:
 
     # ── Map point management ──────────────────────────────────
 
-    def add_map_points(self, positions: np.ndarray, descriptors: np.ndarray = None):
+    def add_map_points(self, positions: np.ndarray, descriptors: np.ndarray = None, colors: np.ndarray = None):
         """
         Add a batch of new 3D map points.
 
         Args:
             positions   : [N, 3] world-space coords
             descriptors : [N, 32] ORB descriptors (optional)
+            colors      : [N, 3] RGB colors (optional)
         """
         for i, pos in enumerate(positions):
             # Skip degenerate points
             if not np.all(np.isfinite(pos)):
                 continue
-            if np.linalg.norm(pos) > 200:   # too far from origin
+            if np.linalg.norm(pos) > 5000:   # too far from origin
                 continue
 
             desc = descriptors[i] if descriptors is not None else np.zeros(32, np.uint8)
+            col = colors[i] if colors is not None else np.array([200, 200, 200], dtype=np.uint8)
             mp = MapPoint(
                 id          = self._mp_id,
                 position    = pos.copy(),
                 descriptor  = desc,
+                color       = col.copy(),
                 observations = 1,
                 last_seen    = self.frame_count,
             )
@@ -173,6 +177,12 @@ class SLAMMap:
         if not self.map_points:
             return np.zeros((0, 3), dtype=np.float32)
         return np.array([mp.position for mp in self.map_points], dtype=np.float32)
+
+    def get_map_colors(self) -> np.ndarray:
+        """Return all map point colors as [N, 3] numpy array."""
+        if not self.map_points:
+            return np.zeros((0, 3), dtype=np.uint8)
+        return np.array([mp.color for mp in self.map_points], dtype=np.uint8)
 
     # ── Trajectory tracking ───────────────────────────────────
 
@@ -235,6 +245,10 @@ class SLAMMap:
         mp_pos = self.get_map_positions()
         np.save(path / 'map_points.npy', mp_pos)
 
+        # Map colors
+        mp_col = self.get_map_colors()
+        np.save(path / 'map_colors.npy', mp_col)
+
         # Keyframe poses
         kf_poses = np.array([
             kf.pose.cpu().numpy() for kf in self.keyframes
@@ -264,8 +278,13 @@ class SLAMMap:
         self.trajectory = list(traj)
 
         mp_pos = np.load(path / 'map_points.npy')
+        try:
+            mp_col = np.load(path / 'map_colors.npy')
+        except FileNotFoundError:
+            mp_col = np.full((len(mp_pos), 3), 200, dtype=np.uint8)
+
         self.map_points = [
-            MapPoint(id=i, position=mp_pos[i], descriptor=np.zeros(32, np.uint8))
+            MapPoint(id=i, position=mp_pos[i], descriptor=np.zeros(32, np.uint8), color=mp_col[i])
             for i in range(len(mp_pos))
         ]
         self._mp_id = len(self.map_points)
